@@ -43,6 +43,11 @@ type ProviderConfig struct {
 	// Client reaches the credential services. When nil, a default client (backed
 	// by Application Default Credentials) is created lazily on first use.
 	Client *Client
+	// Store caches resolved credentials across requests (keyed by app, user, and
+	// resource). When nil, an in-memory store is used. Caching matters here
+	// because each miss is a network round-trip (and up to a ~10s pending poll)
+	// to the credential service.
+	Store auth.CredentialStore
 }
 
 // NewProvider returns an [auth.CredentialProvider] that resolves credentials for
@@ -58,11 +63,16 @@ func NewProvider(scheme Scheme, cfg *ProviderConfig) (auth.CredentialProvider, e
 	if cfg == nil {
 		cfg = &ProviderConfig{}
 	}
-	return &provider{scheme: scheme, client: cfg.Client}, nil
+	store := cfg.Store
+	if store == nil {
+		store = auth.NewInMemoryCredentialStore()
+	}
+	return &provider{scheme: scheme, store: store, client: cfg.Client}, nil
 }
 
 type provider struct {
 	scheme Scheme
+	store  auth.CredentialStore
 
 	mu     sync.Mutex
 	client *Client
@@ -81,16 +91,27 @@ func (p *provider) Credential(ctx context.Context) (auth.Credential, error) {
 		return nil, fmt.Errorf("gcp: ADK context has no user id")
 	}
 
+	key := auth.CredentialKey{AppName: rc.AppName(), UserID: userID, Key: p.scheme.Name}
+	if cred, ok, err := p.store.Get(ctx, key); err == nil && ok {
+		return cred, nil
+	}
+
 	client, err := p.resolveClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return client.RetrieveCredential(ctx, Request{
+	cred, expiresAt, err := client.retrieve(ctx, Request{
 		Resource:    p.scheme.Name,
 		UserID:      userID,
 		Scopes:      p.scheme.Scopes,
 		ContinueURI: p.scheme.ContinueURI,
 	})
+	if err != nil {
+		return nil, err
+	}
+	// Best-effort cache: a store write failure must not fail auth.
+	_ = p.store.Set(ctx, key, cred, expiresAt)
+	return cred, nil
 }
 
 // resolveClient returns the configured client, creating a default one (backed by

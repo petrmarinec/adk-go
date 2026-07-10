@@ -15,16 +15,19 @@
 package mcptoolset_test
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/oauth2/clientcredentials"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/auth"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/toolinternal"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/mcptoolset"
 )
 
@@ -98,25 +101,7 @@ func TestMCPToolSetAuthOverHTTP(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
-			tools, err := ts.Tools(newReadonlyCtx(t))
-			if err != nil {
-				t.Fatalf("Tools (with auth): %v", err)
-			}
-			if len(tools) != 1 || tools[0].Name() != "get_weather" {
-				t.Fatalf("got %d tools, want [get_weather]", len(tools))
-			}
-			ft, ok := tools[0].(toolinternal.FunctionTool)
-			if !ok {
-				t.Fatalf("tool %T is not a FunctionTool", tools[0])
-			}
-			invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
-			got, err := ft.Run(agent.NewToolContext(invCtx, "", nil, nil), map[string]any{"city": "london"})
-			if err != nil {
-				t.Fatalf("Run (with auth): %v", err)
-			}
-			if got == nil {
-				t.Fatal("Run returned a nil result")
-			}
+			callWeatherTool(t, ts)
 
 			// Without the provider: the server rejects with 401.
 			noAuth, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint})
@@ -128,4 +113,83 @@ func TestMCPToolSetAuthOverHTTP(t *testing.T) {
 			}
 		})
 	}
+}
+
+// callWeatherTool lists the toolset's tools and runs get_weather("london"),
+// returning the result. Both requests ride the auth RoundTripper, so this
+// succeeds only when Config.Auth attached a credential the server accepts.
+func callWeatherTool(t *testing.T, ts tool.Toolset) map[string]any {
+	t.Helper()
+	tools, err := ts.Tools(newReadonlyCtx(t))
+	if err != nil {
+		t.Fatalf("Tools: %v", err)
+	}
+	if len(tools) != 1 || tools[0].Name() != "get_weather" {
+		t.Fatalf("got %d tools, want [get_weather]", len(tools))
+	}
+	ft, ok := tools[0].(toolinternal.FunctionTool)
+	if !ok {
+		t.Fatalf("tool %T is not a FunctionTool", tools[0])
+	}
+	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	got, err := ft.Run(agent.NewToolContext(invCtx, "", nil, nil), map[string]any{"city": "london"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got == nil {
+		t.Fatal("Run returned a nil result")
+	}
+	return got
+}
+
+// startClientCredentialsTokenServer starts a local OAuth2 token endpoint that
+// implements the 2-legged client_credentials grant: it verifies the client id
+// and secret (accepting them via HTTP Basic or form body, as x/oauth2 may send
+// either) and returns issueToken.
+func startClientCredentialsTokenServer(t *testing.T, wantID, wantSecret, issueToken string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		id, secret, ok := r.BasicAuth()
+		if !ok {
+			id, secret = r.PostForm.Get("client_id"), r.PostForm.Get("client_secret")
+		}
+		if r.PostForm.Get("grant_type") != "client_credentials" || id != wantID || secret != wantSecret {
+			http.Error(w, "invalid_client", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"`+issueToken+`","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// TestMCPToolSetAuthClientCredentials demonstrates, offline, 2-legged
+// (client_credentials) OAuth over MCP: a local token endpoint exchanges the
+// client id/secret for a bearer token, auth.TokenSourceProvider mints and caches
+// it, and the MCP server accepts the resulting Authorization header.
+func TestMCPToolSetAuthClientCredentials(t *testing.T) {
+	const minted = "cc-minted-access-token"
+	tokenURL := startClientCredentialsTokenServer(t, "client-id", "client-secret", minted)
+
+	endpoint := startAuthedMCPServer(t, func(r *http.Request) bool {
+		return r.Header.Get("Authorization") == "Bearer "+minted
+	})
+
+	cc := clientcredentials.Config{
+		ClientID:     "client-id",
+		ClientSecret: "client-secret",
+		TokenURL:     tokenURL,
+	}
+	provider := auth.TokenSourceProvider(cc.TokenSource(t.Context()))
+
+	ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint, Auth: provider})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	callWeatherTool(t, ts)
 }

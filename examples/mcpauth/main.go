@@ -12,32 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package main shows how to attach per-user Google Cloud credentials to an MCP
-// toolset with the ADK auth subsystem, covering both the non-interactive path
-// and the interactive (3-legged) OAuth consent flow.
+// Package main shows how to attach credentials to an MCP toolset with the ADK
+// auth subsystem, using any of the built-in providers — selected with AUTH_MODE.
 //
-// Run (needs a real streamable-HTTP MCP server and a GCP auth resource):
+// Common env (needs a real streamable-HTTP MCP server):
 //
 //	export GOOGLE_API_KEY=...           # for the Gemini model
 //	export MCP_ENDPOINT=https://...     # streamable-HTTP MCP server URL
-//	export GCP_AUTH_RESOURCE=projects/my-proj/locations/us/authProviders/my-provider
-//	export GCP_CONTINUE_URI=https://my-app.example/oauth/callback   # 3-legged only
 //	go run ./examples/mcpauth web
 //
-// The consent flow only completes against a real GCP resource; the code below is
-// otherwise a faithful, buildable template for wiring auth into mcptoolset.
+// AUTH_MODE selects the provider (default "gcp"):
+//
+//	gcp     GCP_AUTH_RESOURCE=projects/*/locations/*/authProviders|connectors/*
+//	        (per-user; supports interactive 3-legged consent via GCP_CONTINUE_URI)
+//	apikey  API_KEY=...  [API_KEY_HEADER=X-Api-Key]   # header API key
+//	static  BEARER_TOKEN=...                          # static bearer token
+//	adc     (Application Default Credentials; e.g. *.googleapis.com servers)
+//	sa      [SA_KEY_FILE=/path/key.json] (else ADC)   # service account
+//
+// The GCP interactive consent flow only completes against a real resource; the
+// code is otherwise a faithful, buildable template for wiring auth into mcptoolset.
 package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/auth"
 	"google.golang.org/adk/v2/auth/gcp"
 	"google.golang.org/adk/v2/cmd/launcher"
 	"google.golang.org/adk/v2/cmd/launcher/full"
@@ -57,32 +66,16 @@ func main() {
 		log.Fatalf("Failed to create model: %v", err)
 	}
 
-	endpoint := mustEnv("MCP_ENDPOINT")
-
-	// gcp.NewProvider resolves a Google Cloud credential for the acting user. The
-	// resource name selects the backing service automatically:
-	//
-	//	projects/*/locations/*/connectors/*     -> IAM Connector
-	//	projects/*/locations/*/authProviders/*  -> Agent Identity (managed OAuth)
-	//
-	// The provider reads the user's identity from the ADK invocation context, so
-	// each end user gets their own credential — never a single shared one.
-	provider, err := gcp.NewProvider(gcp.Scheme{
-		Name:   mustEnv("GCP_AUTH_RESOURCE"),
-		Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"},
-		// ContinueURI is the developer-hosted landing that finalizes 3-legged
-		// consent; leave empty for non-interactive (server-side) resources.
-		ContinueURI: os.Getenv("GCP_CONTINUE_URI"),
-	})
+	provider, err := providerFromEnv()
 	if err != nil {
-		log.Fatalf("Failed to create GCP auth provider: %v", err)
+		log.Fatalf("Failed to create auth provider: %v", err)
 	}
 
 	// Setting Config.Auth makes mcptoolset own transport construction: it builds
 	// a streamable-HTTP transport to Endpoint whose client applies the resolved
 	// credential to every request via a context-aware RoundTripper.
 	mcpToolSet, err := mcptoolset.New(mcptoolset.Config{
-		Endpoint: endpoint,
+		Endpoint: mustEnv("MCP_ENDPOINT"),
 		Auth:     provider,
 	})
 	if err != nil {
@@ -90,7 +83,7 @@ func main() {
 	}
 
 	a, err := llmagent.New(llmagent.Config{
-		Name:        "gcp_mcp_agent",
+		Name:        "auth_mcp_agent",
 		Model:       model,
 		Description: "Agent that calls an authenticated MCP server.",
 		Instruction: "You are a helpful assistant. Use the available MCP tools to answer.",
@@ -102,14 +95,15 @@ func main() {
 
 	// How auth resolves at run time:
 	//
-	//   - Non-interactive (server-side, 2-legged, ADC): the provider mints a
-	//     credential and the transport attaches it. Nothing surfaces to the user.
+	//   - Non-interactive (API key, static bearer, ADC, service account, GCP
+	//     server-side): the provider mints a credential and the transport attaches
+	//     it. Nothing surfaces to the user.
 	//
-	//   - Interactive (3-legged): if the resource requires user consent, the tool
-	//     pauses and ADK emits an "adk_request_credential" function call
-	//     (see tool/authconsent) carrying the consent URL. The client — ADK Web,
-	//     or the "web"/console launcher below — presents the URL; once the user
-	//     consents, ADK resumes the original tool call automatically.
+	//   - Interactive (GCP 3-legged): if the resource requires user consent, the
+	//     tool pauses and ADK emits an "adk_request_credential" function call (see
+	//     tool/authconsent) carrying the consent URL. The client — ADK Web, or the
+	//     "web"/console launcher below — presents the URL; once the user consents,
+	//     ADK resumes the original tool call automatically.
 	config := &launcher.Config{
 		AgentLoader: agent.NewSingleLoader(a),
 	}
@@ -119,10 +113,55 @@ func main() {
 	}
 }
 
+// providerFromEnv builds the auth.CredentialProvider selected by AUTH_MODE,
+// illustrating how each built-in provider wires into mcptoolset.Config.Auth.
+func providerFromEnv() (auth.CredentialProvider, error) {
+	const cloudPlatform = "https://www.googleapis.com/auth/cloud-platform"
+
+	switch strings.ToLower(os.Getenv("AUTH_MODE")) {
+	case "", "gcp":
+		// GCP Agent Identity / IAM Connector: per-user, and the only mode that can
+		// drive interactive 3-legged consent (via ContinueURI). The backing service
+		// is chosen from the resource name (authProviders/* vs connectors/*).
+		return gcp.NewProvider(gcp.Scheme{
+			Name:        mustEnv("GCP_AUTH_RESOURCE"),
+			Scopes:      []string{cloudPlatform},
+			ContinueURI: os.Getenv("GCP_CONTINUE_URI"), // 3-legged only; empty otherwise
+		})
+	case "apikey":
+		return auth.APIKey(envOr("API_KEY_HEADER", "X-Api-Key"), mustEnv("API_KEY")), nil
+	case "static":
+		return auth.StaticToken(mustEnv("BEARER_TOKEN")), nil
+	case "adc":
+		return auth.ADC(cloudPlatform), nil
+	case "sa":
+		// From an explicit JSON key file, or Application Default Credentials when
+		// SA_KEY_FILE is unset.
+		var key []byte
+		if f := os.Getenv("SA_KEY_FILE"); f != "" {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				return nil, fmt.Errorf("read SA_KEY_FILE: %w", err)
+			}
+			key = b
+		}
+		return auth.ServiceAccount(auth.ServiceAccountConfig{JSONKey: key, Scopes: []string{cloudPlatform}}), nil
+	default:
+		return nil, fmt.Errorf("unknown AUTH_MODE %q (want gcp|apikey|static|adc|sa)", os.Getenv("AUTH_MODE"))
+	}
+}
+
 func mustEnv(name string) string {
 	v := os.Getenv(name)
 	if v == "" {
 		log.Fatalf("environment variable %s must be set", name)
 	}
 	return v
+}
+
+func envOr(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
 }

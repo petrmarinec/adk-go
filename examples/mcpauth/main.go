@@ -25,10 +25,12 @@
 //
 //	gcp     GCP_AUTH_RESOURCE=projects/*/locations/*/authProviders|connectors/*
 //	        (per-user; supports interactive 3-legged consent via GCP_CONTINUE_URI)
-//	apikey  API_KEY=...  [API_KEY_HEADER=X-Api-Key]   # header API key
-//	static  BEARER_TOKEN=...                          # static bearer token
-//	adc     (Application Default Credentials; e.g. *.googleapis.com servers)
-//	sa      [SA_KEY_FILE=/path/key.json] (else ADC)   # service account
+//	apikey    API_KEY=...  [API_KEY_HEADER=X-Api-Key]   # header API key
+//	static    BEARER_TOKEN=...                          # static bearer token
+//	oauth2cc  OAUTH_CLIENT_ID=... OAUTH_CLIENT_SECRET=... OAUTH_TOKEN_URL=... [OAUTH_SCOPES="a b"]
+//	          # 2-legged OAuth (client credentials)
+//	adc       (Application Default Credentials; e.g. *.googleapis.com servers)
+//	sa        [SA_KEY_FILE=/path/key.json] (else ADC)   # service account
 //
 // The GCP interactive consent flow only completes against a real resource; the
 // code is otherwise a faithful, buildable template for wiring auth into mcptoolset.
@@ -42,6 +44,7 @@ import (
 	"os/signal"
 	"strings"
 
+	"golang.org/x/oauth2/clientcredentials"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -132,6 +135,16 @@ func providerFromEnv() (auth.CredentialProvider, error) {
 		return auth.APIKey(envOr("API_KEY_HEADER", "X-Api-Key"), mustEnv("API_KEY")), nil
 	case "static":
 		return auth.StaticToken(mustEnv("BEARER_TOKEN")), nil
+	case "oauth2cc":
+		// 2-legged OAuth (client credentials): the token endpoint issues a token
+		// from the client id/secret; TokenSource caches and refreshes it.
+		cc := clientcredentials.Config{
+			ClientID:     mustEnv("OAUTH_CLIENT_ID"),
+			ClientSecret: mustEnv("OAUTH_CLIENT_SECRET"),
+			TokenURL:     mustEnv("OAUTH_TOKEN_URL"),
+			Scopes:       strings.Fields(os.Getenv("OAUTH_SCOPES")),
+		}
+		return auth.TokenSourceProvider(cc.TokenSource(context.Background())), nil
 	case "adc":
 		return auth.ADC(cloudPlatform), nil
 	case "sa":
@@ -147,7 +160,7 @@ func providerFromEnv() (auth.CredentialProvider, error) {
 		}
 		return auth.ServiceAccount(auth.ServiceAccountConfig{JSONKey: key, Scopes: []string{cloudPlatform}}), nil
 	default:
-		return nil, fmt.Errorf("unknown AUTH_MODE %q (want gcp|apikey|static|adc|sa)", os.Getenv("AUTH_MODE"))
+		return nil, fmt.Errorf("unknown AUTH_MODE %q (want gcp|apikey|static|oauth2cc|adc|sa)", os.Getenv("AUTH_MODE"))
 	}
 }
 

@@ -28,13 +28,14 @@ import (
 	"google.golang.org/adk/v2/tool/mcptoolset"
 )
 
-// startAuthedMCPServer starts a local streamable-HTTP MCP server that requires a
-// bearer token on *every* request — tool listing and tool calling alike. It is
-// the Go analog of adk-python's
-// contributing/samples/mcp/mcp_toolset_auth/oauth_mcp_server.py and lets this
-// test verify, fully offline, that mcptoolset.Config.Auth attaches the
+// startAuthedMCPServer starts a local streamable-HTTP MCP server that serves a
+// request only when authOK reports the credential is present, rejecting others
+// with 401 — on *every* request, tool listing and tool calling alike. It is the
+// Go analog of adk-python's
+// contributing/samples/mcp/mcp_toolset_auth/oauth_mcp_server.py and lets these
+// tests verify, fully offline, that mcptoolset.Config.Auth attaches the
 // credential end-to-end over the real HTTP transport.
-func startAuthedMCPServer(t *testing.T, wantToken string) string {
+func startAuthedMCPServer(t *testing.T, authOK func(*http.Request) bool) string {
 	t.Helper()
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "authed_weather", Version: "v1.0.0"}, nil)
@@ -42,7 +43,7 @@ func startAuthedMCPServer(t *testing.T, wantToken string) string {
 
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 	authed := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+wantToken {
+		if !authOK(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -65,55 +66,66 @@ func newReadonlyCtx(t *testing.T) agent.ReadonlyContext {
 }
 
 // TestMCPToolSetAuthOverHTTP is a self-contained, offline demonstration that
-// mcptoolset.Config.Auth authenticates outgoing MCP requests: with the right
-// provider the credential is attached to both listing and calling; without it
-// the server rejects the request with 401.
+// mcptoolset.Config.Auth authenticates outgoing MCP requests for different
+// credential providers (bearer token, header API key): with the provider the
+// credential is attached to both listing and calling; without it the server
+// rejects the request with 401.
 func TestMCPToolSetAuthOverHTTP(t *testing.T) {
-	const token = "test_access_token_12345"
-	endpoint := startAuthedMCPServer(t, token)
+	cases := []struct {
+		name     string
+		authOK   func(*http.Request) bool // server-side check
+		provider auth.CredentialProvider  // client-side provider
+	}{
+		{
+			name:     "bearer token",
+			authOK:   func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer secret-token" },
+			provider: auth.StaticToken("secret-token"),
+		},
+		{
+			name:     "header API key",
+			authOK:   func(r *http.Request) bool { return r.Header.Get("X-Api-Key") == "secret-key" },
+			provider: auth.APIKey("X-Api-Key", "secret-key"),
+		},
+	}
 
-	t.Run("with auth: listing and calling succeed", func(t *testing.T) {
-		ts, err := mcptoolset.New(mcptoolset.Config{
-			Endpoint: endpoint,
-			Auth:     auth.StaticToken(token),
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := startAuthedMCPServer(t, tc.authOK)
+
+			// With the provider: listing and calling both succeed (each rides the
+			// auth RoundTripper).
+			ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint, Auth: tc.provider})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			tools, err := ts.Tools(newReadonlyCtx(t))
+			if err != nil {
+				t.Fatalf("Tools (with auth): %v", err)
+			}
+			if len(tools) != 1 || tools[0].Name() != "get_weather" {
+				t.Fatalf("got %d tools, want [get_weather]", len(tools))
+			}
+			ft, ok := tools[0].(toolinternal.FunctionTool)
+			if !ok {
+				t.Fatalf("tool %T is not a FunctionTool", tools[0])
+			}
+			invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+			got, err := ft.Run(agent.NewToolContext(invCtx, "", nil, nil), map[string]any{"city": "london"})
+			if err != nil {
+				t.Fatalf("Run (with auth): %v", err)
+			}
+			if got == nil {
+				t.Fatal("Run returned a nil result")
+			}
+
+			// Without the provider: the server rejects with 401.
+			noAuth, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint})
+			if err != nil {
+				t.Fatalf("New (no auth): %v", err)
+			}
+			if _, err := noAuth.Tools(newReadonlyCtx(t)); err == nil {
+				t.Fatal("Tools (no auth) succeeded, want an authorization error")
+			}
 		})
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-
-		// Tool listing rides the auth RoundTripper.
-		tools, err := ts.Tools(newReadonlyCtx(t))
-		if err != nil {
-			t.Fatalf("Tools (with auth): %v", err)
-		}
-		if len(tools) != 1 || tools[0].Name() != "get_weather" {
-			t.Fatalf("got %d tools, want [get_weather]", len(tools))
-		}
-
-		// Tool calling also rides the auth RoundTripper. The concrete MCP tool is a
-		// FunctionTool; that is how the flow invokes it.
-		ft, ok := tools[0].(toolinternal.FunctionTool)
-		if !ok {
-			t.Fatalf("tool %T is not a FunctionTool", tools[0])
-		}
-		invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
-		toolCtx := agent.NewToolContext(invCtx, "", nil, nil)
-		got, err := ft.Run(toolCtx, map[string]any{"city": "london"})
-		if err != nil {
-			t.Fatalf("Run (with auth): %v", err)
-		}
-		if got == nil {
-			t.Fatal("Run returned a nil result")
-		}
-	})
-
-	t.Run("without auth: server rejects with 401", func(t *testing.T) {
-		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint}) // no Auth
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		if _, err := ts.Tools(newReadonlyCtx(t)); err == nil {
-			t.Fatal("Tools (no auth) succeeded, want an authorization error")
-		}
-	})
+	}
 }

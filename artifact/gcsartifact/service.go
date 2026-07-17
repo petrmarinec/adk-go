@@ -21,10 +21,12 @@ package gcsartifact
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -32,6 +34,7 @@ import (
 
 	"cloud.google.com/go/storage"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 	"google.golang.org/genai"
@@ -90,50 +93,84 @@ func buildUserPrefix(appName, userID string) string {
 	return fmt.Sprintf("%s/%s/user/", appName, userID)
 }
 
-// Save implements [artifact.Service]
-func (s *gcsService) Save(ctx context.Context, req *artifact.SaveRequest) (_ *artifact.SaveResponse, err error) {
-	err = req.Validate()
-	if err != nil {
+// maxSaveAttempts bounds Save's optimistic-concurrency retries. A retry happens
+// only when a concurrent writer already claimed the version Save picked, so this
+// caps how many colliding writers Save tolerates before giving up.
+const maxSaveAttempts = 16
+
+// errVersionConflict is returned by Save when concurrent writers keep claiming
+// the target version and the retry budget is exhausted.
+var errVersionConflict = errors.New("artifact version conflict")
+
+// Save implements [artifact.Service].
+//
+// Version numbers are assigned with optimistic concurrency: Save lists the
+// existing versions, targets max+1, and writes with a "does not exist"
+// precondition so a version is never silently overwritten. GCS has no
+// transaction spanning the list and the write, so if a concurrent writer
+// already claimed that version the write fails the precondition (HTTP 412);
+// Save then re-reads the versions and retries with a fresh number, up to
+// [maxSaveAttempts].
+func (s *gcsService) Save(ctx context.Context, req *artifact.SaveRequest) (*artifact.SaveResponse, error) {
+	if err := req.Validate(); err != nil {
 		return nil, fmt.Errorf("request validation failed: %w", err)
 	}
 	appName, userID, sessionID, fileName := req.AppName, req.UserID, req.SessionID, req.FileName
-	newArtifact := req.Part
 
-	nextVersion := int64(1)
+	for attempt := 0; attempt < maxSaveAttempts; attempt++ {
+		response, err := s.versions(ctx, &artifact.VersionsRequest{
+			AppName: appName, UserID: userID, SessionID: sessionID, FileName: fileName,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to list artifact versions: %w", err)
+		}
+		nextVersion := int64(1)
+		if len(response.Versions) > 0 {
+			nextVersion = slices.Max(response.Versions) + 1
+		}
 
-	// TODO race condition, could use mutex but it's a remote resource so the issue would still occurs
-	// with multiple consumers, and gcs does not have transactions spanning several operations
-	response, err := s.versions(ctx, &artifact.VersionsRequest{
-		AppName: req.AppName, UserID: req.UserID, SessionID: req.SessionID, FileName: req.FileName,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to list artifact versions: %w", err)
+		blobName := buildBlobName(appName, userID, sessionID, fileName, nextVersion)
+		obj := s.bucket.object(blobName).ifNotExist()
+		if err := writeArtifact(ctx, obj, req.Part); err != nil {
+			if isPreconditionFailed(err) {
+				continue // another writer claimed this version; retry with the next one
+			}
+			return nil, fmt.Errorf("failed to save artifact: %w", err)
+		}
+		return &artifact.SaveResponse{Version: nextVersion}, nil
 	}
-	if len(response.Versions) > 0 {
-		nextVersion = slices.Max(response.Versions) + 1
-	}
+	return nil, fmt.Errorf("failed to save artifact %q after %d attempts: %w", fileName, maxSaveAttempts, errVersionConflict)
+}
 
-	blobName := buildBlobName(appName, userID, sessionID, fileName, nextVersion)
-	writer := s.bucket.object(blobName).newWriter(ctx)
+// writeArtifact streams part to obj and reports any write or close error. When
+// obj carries a precondition, GCS enforces it at Close time.
+func writeArtifact(ctx context.Context, obj gcsObject, part *genai.Part) (err error) {
+	writer := obj.newWriter(ctx)
 	defer func() {
 		if closeErr := writer.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("failed to close blob writer: %w", closeErr)
+			err = closeErr
 		}
 	}()
 
-	if newArtifact.InlineData != nil {
-		writer.SetContentType(newArtifact.InlineData.MIMEType)
-		if _, err := writer.Write(newArtifact.InlineData.Data); err != nil {
-			return nil, fmt.Errorf("failed to write blob to GCS: %w", err)
+	if part.InlineData != nil {
+		writer.SetContentType(part.InlineData.MIMEType)
+		if _, err := writer.Write(part.InlineData.Data); err != nil {
+			return fmt.Errorf("failed to write blob to GCS: %w", err)
 		}
 	} else {
 		writer.SetContentType("text/plain")
-		if _, err := writer.Write([]byte(newArtifact.Text)); err != nil {
-			return nil, fmt.Errorf("failed to write text to GCS: %w", err)
+		if _, err := writer.Write([]byte(part.Text)); err != nil {
+			return fmt.Errorf("failed to write text to GCS: %w", err)
 		}
 	}
+	return nil
+}
 
-	return &artifact.SaveResponse{Version: nextVersion}, nil
+// isPreconditionFailed reports whether err is a GCS precondition failure
+// (HTTP 412), i.e. another writer already claimed the target version.
+func isPreconditionFailed(err error) bool {
+	var apiErr *googleapi.Error
+	return errors.As(err, &apiErr) && apiErr.Code == http.StatusPreconditionFailed
 }
 
 // Delete implements [artifact.Service]

@@ -39,6 +39,11 @@ type gcsObject interface {
 	newReader(ctx context.Context) (io.ReadCloser, error)
 	delete(ctx context.Context) error
 	attrs(ctx context.Context) (*storage.ObjectAttrs, error)
+	// ifNotExist returns a handle whose writes succeed only if the object does
+	// not already exist (a GCS generation precondition). A write to an existing
+	// object fails at Close time with an HTTP 412 error; Save relies on this so
+	// concurrent writers that pick the same version can't clobber each other.
+	ifNotExist() gcsObject
 }
 
 // gcsObjectIterator
@@ -95,6 +100,11 @@ type gcsObjectWrapper struct {
 // NewWriter implements the gcsObject interface for gcsObjectWrapper.
 func (w *gcsObjectWrapper) newWriter(ctx context.Context) gcsWriter {
 	return &gcsWriterWrapper{w: w.object.NewWriter(ctx)}
+}
+
+// ifNotExist implements the gcsObject interface for gcsObjectWrapper.
+func (w *gcsObjectWrapper) ifNotExist() gcsObject {
+	return &gcsObjectWrapper{object: w.object.If(storage.Conditions{DoesNotExist: true})}
 }
 
 // NewReader implements the gcsObject interface for gcsObjectWrapper.
